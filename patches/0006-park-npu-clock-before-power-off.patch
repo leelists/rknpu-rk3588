@@ -1,0 +1,140 @@
+From: rknpu-rk3588 project <noreply@example.invalid>
+Subject: [PATCH] drv: park the NPU clock on GPLL before the domains go off
+
+Reloading the module (rmmod, then modprobe/insmod) fails once the NPU
+clock has left its boot rate: "failed to get ack on domain 'nputop'"
+(-110), or a bus lockup that only the watchdog recovers. A reload done
+while the NPU was still at 200 MHz works.
+
+Cause, in mainline TF-A (v2.13.0, plat/rockchip/rk3588/drivers/scmi/
+rk3588_clk.c): the SCMI NPU clock is fed by the NPU PVTPLL, a ring
+oscillator configured through NPU_GRF (0xfd5a2000), for every rate from
+300 to 1000 MHz, and by GPLL only at 200 MHz (CRU_CLKSEL_CON(74) bit 0
+selects the PVTPLL). Linux powers the NPU domains off and on directly
+through the PMU, and nothing reprograms the PVTPLL afterwards
+(pvtplls_resume() only handles the CPU clusters and the DSU, and
+clk_scmi_npu_set_status() is a no-op). After rmmod the domains go off
+with the mux still on the PVTPLL; when they are powered on again, the
+NPU has no clock and never acks the idle request. At boot it works
+because the boot loader leaves the NPU on GPLL at 200 MHz. TF-A itself
+parks the NPU on a normal PLL before a reset
+(sys_reset_pvtplls_prepare()).
+
+Set the "scmi_clk" clock to 200 MHz:
+- in rknpu_remove(), right after the devfreq governor is stopped and
+  before the power off, i.e. while the domains are still on (held in
+  IOMMU mode);
+- in rknpu_init(), before any NPU domain is powered on (a no-op at boot,
+  where the clock is already at 200 MHz).
+For 200 MHz the TF-A only writes CRU registers, which are always on, so
+this is safe whatever the domain state. The opposite is not: a PVTPLL
+rate must never be requested while the domains are off, since the TF-A
+would then write NPU_GRF.
+
+Tested on Radxa ROCK 5B and FriendlyElec NanoPC-T6 (RK3588), Armbian
+7.3.6-edge-rockchip64, TF-A v2.13.0: module load at boot, MobileNet
+inference on 1 and 3 cores; on the NanoPC-T6, four rmmod/insmod cycles
+with the NPU domains and vdd_npu_s0 really powered off, three of them
+with the NPU at 1 GHz when rmmod ran, inference OK after each reload.
+Before the patch, the same cycle failed with -110 or locked up the
+board. Check: busybox devmem 0xfd7c0428 32 reads bit 0 = 1 at 300 MHz
+and up, 0 after rmmod.
+
+--- a/src/rknpu_drv.c
++++ b/src/rknpu_drv.c
+@@ -356,6 +356,76 @@
+ static struct device *rknpu_pd_iommu;
+ static int rknpu_power_off(struct rknpu_device *rknpu_dev);
+ 
++/*
++ * Park the NPU clock on a normal PLL before the NPU power domains go off.
++ *
++ * On RK3588 the TF-A SCMI clock driver feeds the NPU from its PVTPLL (a ring
++ * oscillator configured through NPU_GRF) for 300..1000 MHz, and from GPLL only
++ * at 200 MHz (CRU_CLKSEL_CON(74) bit 0 selects the PVTPLL). Linux powers the
++ * NPU domains off and on directly through the PMU, and nothing reprograms the
++ * PVTPLL afterwards: powering the domains back on while the mux still points
++ * to the PVTPLL leaves them without a clock, so "failed to get ack on domain
++ * 'nputop'" (-110) or a bus lockup on the next load. Loading at boot works
++ * because the boot loader leaves the NPU on GPLL at 200 MHz.
++ *
++ * Set 200 MHz (the boot rate) before the domains are released, and before
++ * they are powered on at load time. For 200 MHz the TF-A only writes CRU
++ * registers, which are always on, so this is safe in any domain state. Never
++ * request a PVTPLL rate (300 MHz and up) while the domains are off: the TF-A
++ * would then write NPU_GRF.
++ */
++#define RKNPU_PARK_RATE 200000000UL
++
++static void rknpu_park_npu_clock(struct clk *clk, const char *when)
++{
++	unsigned long old;
++	int ret;
++
++	if (IS_ERR_OR_NULL(clk))
++		return;
++
++	old = clk_get_rate(clk);
++	ret = clk_set_rate(clk, RKNPU_PARK_RATE);
++	if (ret)
++		pr_err("RKNPU: %s: cannot park npu clock at %lu Hz: %d\n", when,
++		       RKNPU_PARK_RATE, ret);
++	else
++		pr_info("RKNPU: %s: npu clock parked at %lu Hz (was %lu Hz)\n",
++			when, clk_get_rate(clk), old);
++}
++
++static void rknpu_park_npu_clock_dev(struct rknpu_device *rknpu_dev,
++				     const char *when)
++{
++	int i;
++
++	for (i = 0; i < rknpu_dev->num_clks; i++) {
++		if (rknpu_dev->clks[i].id &&
++		    !strcmp(rknpu_dev->clks[i].id, "scmi_clk")) {
++			rknpu_park_npu_clock(rknpu_dev->clks[i].clk, when);
++			return;
++		}
++	}
++}
++
++static void rknpu_park_npu_clock_of(const char *when)
++{
++	struct device_node *np;
++	struct clk *clk;
++
++	np = of_find_compatible_node(NULL, NULL, "rockchip,rk3588-rknpu");
++	if (!np)
++		return;
++
++	clk = of_clk_get_by_name(np, "scmi_clk");
++	of_node_put(np);
++	if (IS_ERR(clk))
++		return;
++
++	rknpu_park_npu_clock(clk, when);
++	clk_put(clk);
++}
++
+ static void rknpu_power_off_delay_work(struct work_struct *power_off_work)
+ {
+ 	int ret = 0;
+@@ -1628,6 +1698,8 @@
+ 
+ #ifndef FPGA_PLATFORM
+ 	rknpu_devfreq_remove(rknpu_dev);
++	/* governor stopped: no rate change from now on (see above) */
++	rknpu_park_npu_clock_dev(rknpu_dev, "remove");
+ #endif
+ 
+ 	mutex_lock(&rknpu_dev->power_lock);
+@@ -1815,6 +1887,9 @@
+ {
+ 	int ret;
+ 
++	/* before any NPU domain is powered on (no-op at boot: already 200 MHz) */
++	rknpu_park_npu_clock_of("load");
++
+ 	ret = rknpu_hold_power_domains();
+ 	if (ret)
+ 		return ret;

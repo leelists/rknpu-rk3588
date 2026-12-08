@@ -210,7 +210,13 @@ banks sit inside the NPU register windows and the driver falls back to
 3. Soft reset during a 3-core inference loop:
    `echo 1 | sudo tee /sys/kernel/debug/rknpu/reset` → `dmesg` shows
    `iommu reprogrammed after soft reset`; the next inference run passes.
-4. `sudo rmmod rknpu && sudo modprobe rknpu`, then Test 4 again.
+4. `sudo rmmod rknpu && sudo modprobe rknpu`, then Test 4 again. Do it
+   after an inference run, i.e. once devfreq has moved the NPU off its
+   200 MHz boot rate: without patch 0006 the reload then fails
+   (`failed to get ack on domain 'nputop'`, -110) or locks up the board.
+   With 0006, `dmesg` shows `RKNPU: remove: npu clock parked at
+   200000000 Hz` and `busybox devmem 0xfd7c0428 32` reads bit 0 = 0
+   after `rmmod` (1 = NPU on its PVTPLL).
 
 **Without patch 0004, loading the module in IOMMU mode hard-locks the
 SoC.** If something goes wrong, stream `dmesg -W` (and ftrace
@@ -256,4 +262,7 @@ counters.
 | 2026-11-25 | 7.3.4-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 4 single-core (non-IOMMU) | PASS | MobileNet v1 @ 123 inf/s; Rocket nodes disabled instead of deleted |
 | 2026-11-25 | 7.3.4-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 inference | PASS | IOMMU mode, SDK 2.5.0: 118–120 inf/s single-core, 264–275 inf/s 3 cores |
 | 2026-11-25 | 7.3.4-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 large buffers | PASS | 3 GB non-contiguous; 1.75 GB contiguous via fallback; CMA 256 MB untouched |
-| 2026-11-25 | 7.3.4-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 reset / rmmod / boot | PASS | IOMMU reprogrammed after soft reset; NPU domains off after rmmod; auto-load at boot |
+| 2026-11-25 | 7.3.4-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 reset / rmmod / boot | PASS | IOMMU reprogrammed after soft reset; NPU domains off after rmmod; auto-load at boot (reload done at the 200 MHz boot rate only) |
+| 2026-11-25 | 7.3.6-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 rmmod / modprobe after a frequency change | FAIL | `failed to get ack on domain 'nputop'` (-110), then board lock-ups: NPU left on its PVTPLL (fixed by 0006) |
+| 2026-12-08 | 7.3.6-edge-rockchip64 | FriendlyElec NanoPC-T6 (RK3588) | Test 5 inference + 4 rmmod / insmod cycles (0001-0006 + a local devfreq governor patch) | PASS | 501 inf/s single-core, 927 inf/s 3 cores; 3 of the 4 cycles with the NPU at 1 GHz; NPU domains and vdd_npu_s0 off after each rmmod |
+| 2026-12-08 | 7.3.6-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 inference (0001-0006 + a local devfreq governor patch, load at boot) | PASS | 350 inf/s single-core, 691 inf/s 3 cores |

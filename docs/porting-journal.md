@@ -745,7 +745,33 @@ mmapped and freed through the shmem page path. The fallback now uses
   the fallback), all written and read back, CMA untouched.
 - Soft reset during inference, `rmmod`/`modprobe` cycles, and auto-load
   at boot (`/etc/modules-load.d/rknpu.conf`, 7.3 s after kernel start):
-  no warning.
+  no warning. The reload cycles were done while the NPU was still at its
+  200 MHz boot rate; see below for what happens otherwise.
+
+### Module reload after a frequency change (patch 0006)
+
+Later the same day, on 7.3.6, once the NPU had run above 200 MHz,
+`rmmod` + `modprobe` failed: `failed to get ack on domain 'nputop'`
+(-110), and two attempts locked up the board. The three reloads
+recorded that day line up with the rate: the one at the boot rate
+passed, both after a switch to 1 GHz failed.
+
+Mainline TF-A (v2.13.0, `rk3588_clk.c`) feeds the SCMI NPU clock from
+the NPU PVTPLL for every rate from 300 to 1000 MHz, and from GPLL only
+at 200 MHz (`CRU_CLKSEL_CON(74)` bit 0 = PVTPLL). Linux powers the NPU
+domains through the PMU directly and nothing reprograms the PVTPLL when
+they come back, so after `rmmod` the domains go off with the mux on the
+PVTPLL and cannot be powered on again. The boot loader leaves the NPU on
+GPLL at 200 MHz, which is why loading at boot always works.
+
+Patch 0006 sets the clock back to 200 MHz in `rknpu_remove()` (governor
+stopped, domains still on) and in `rknpu_init()` before any domain is
+powered on. 200 MHz only touches always-on CRU registers. Validated on
+a NanoPC-T6 (RK3588, 7.3.6, TF-A v2.13.0): four reload cycles with the
+domains and `vdd_npu_s0` really off, three of them from 1 GHz, inference
+OK after each one. A board running the Rockchip rkbin BL31 (v1.45) also
+selects the PVTPLL at 300 MHz (same register reading); its behaviour on
+reload was not tested.
 - The `dead000000000122` DMA32 page-table concern was not observed with
   16 GB of RAM: the 7.3 driver uses 40-bit page table addresses for
   `rockchip,rk3568-iommu` (`iommu_data_ops_v2`).
