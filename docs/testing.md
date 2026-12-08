@@ -241,10 +241,14 @@ counters.
   SCMI/PD deadlock that requires a physical power-cycle. Passive reads
   are fine. See porting journal "Known issue: devfreq userspace
   governor hangs the board".
-- **NPU frequency doesn't scale up under load.** The vendor's custom
-  devfreq governor relied on `rockchip_system_monitor` which isn't in
-  mainline; our `simple_ondemand` fallback doesn't get the busy signal
-  it expects. Performance measured above is the floor, not the ceiling.
+- **NPU frequency doesn't scale up under load** (without patch 0007).
+  The vendor's custom devfreq governor relied on
+  `rockchip_system_monitor` which isn't in mainline; our
+  `simple_ondemand` fallback doesn't get the busy signal it expects.
+  Patch 0007 makes `rknpu_ondemand` a load-based governor: check
+  `cat /sys/class/devfreq/fdab0000.npu/{governor,polling_interval,cur_freq}`
+  (`rknpu_ondemand`, `50`, 300 MHz at idle, 1 GHz under load). An empty
+  `polling_interval` means a module without 0007, stuck at 200 MHz.
 - **IOMMU is disabled by default.** The default overlay runs in
   non-IOMMU mode (all NPU memory from CMA). IOMMU mode is available with
   `dts/rk3588-rknpu-iommu-overlay.dts` (Test 5), validated on RK3588 /
@@ -264,5 +268,6 @@ counters.
 | 2026-11-25 | 7.3.4-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 large buffers | PASS | 3 GB non-contiguous; 1.75 GB contiguous via fallback; CMA 256 MB untouched |
 | 2026-11-25 | 7.3.4-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 reset / rmmod / boot | PASS | IOMMU reprogrammed after soft reset; NPU domains off after rmmod; auto-load at boot (reload done at the 200 MHz boot rate only) |
 | 2026-11-25 | 7.3.6-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 rmmod / modprobe after a frequency change | FAIL | `failed to get ack on domain 'nputop'` (-110), then board lock-ups: NPU left on its PVTPLL (fixed by 0006) |
-| 2026-12-08 | 7.3.6-edge-rockchip64 | FriendlyElec NanoPC-T6 (RK3588) | Test 5 inference + 4 rmmod / insmod cycles (0001-0006 + a local devfreq governor patch) | PASS | 501 inf/s single-core, 927 inf/s 3 cores; 3 of the 4 cycles with the NPU at 1 GHz; NPU domains and vdd_npu_s0 off after each rmmod |
-| 2026-12-08 | 7.3.6-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 inference (0001-0006 + a local devfreq governor patch, load at boot) | PASS | 350 inf/s single-core, 691 inf/s 3 cores |
+| 2026-11-25 | 7.3.6-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Frequency scaling (0007, Frigate YOLOv9-t) | PASS | 300 MHz / 675 mV idle, 1 GHz under load; 38.8 ms at 5 det/s, 26 ms back-to-back (55 ms before, stuck at 200 MHz) |
+| 2026-12-08 | 7.3.6-edge-rockchip64 | FriendlyElec NanoPC-T6 (RK3588) | Test 5 inference + 4 rmmod / insmod cycles (0001-0007) | PASS | 501 inf/s single-core, 927 inf/s 3 cores; 3 of the 4 cycles with the NPU at 1 GHz; NPU domains and vdd_npu_s0 off after each rmmod |
+| 2026-12-08 | 7.3.6-edge-rockchip64 | Radxa ROCK 5B (RK3588) | Test 5 inference (0001-0007, load at boot) | PASS | 350 inf/s single-core, 691 inf/s 3 cores |

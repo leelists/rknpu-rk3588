@@ -747,6 +747,9 @@ mmapped and freed through the shmem page path. The fallback now uses
   at boot (`/etc/modules-load.d/rknpu.conf`, 7.3 s after kernel start):
   no warning. The reload cycles were done while the NPU was still at its
   200 MHz boot rate; see below for what happens otherwise.
+- The `dead000000000122` DMA32 page-table concern was not observed with
+  16 GB of RAM: the 7.3 driver uses 40-bit page table addresses for
+  `rockchip,rk3568-iommu` (`iommu_data_ops_v2`).
 
 ### Module reload after a frequency change (patch 0006)
 
@@ -772,9 +775,40 @@ domains and `vdd_npu_s0` really off, three of them from 1 GHz, inference
 OK after each one. A board running the Rockchip rkbin BL31 (v1.45) also
 selects the PVTPLL at 300 MHz (same register reading); its behaviour on
 reload was not tested.
-- The `dead000000000122` DMA32 page-table concern was not observed with
-  16 GB of RAM: the 7.3 driver uses 40-bit page table addresses for
-  `rockchip,rk3568-iommu` (`iommu_data_ops_v2`).
+
+### NPU frequency scaling (patch 0007)
+
+On 7.3.4 and 7.3.6 the NPU stayed at 200 MHz, its rate at module load,
+below `min_freq` (300 MHz) and outside the OPP table, with
+`polling_interval` empty: YOLOv9-t in Frigate took about 55 ms per
+detection. The ported `rknpu_ondemand` governor returned
+`rknpu_dev->ondemand_freq`, set once at probe (the vendor
+`rockchip_system_monitor` that updated it is not in mainline), and its
+empty `event_handler` never started polling; `simple_ondemand` was
+rejected (`dvfs failed with (-22) error`) because the driver passed its
+own structure as governor data.
+
+Patch 0007 makes `rknpu_ondemand` a real governor: polling started by
+the event handler (50 ms), busy time of the busiest core since the last
+poll (job in progress included), maximum rate above
+`devfreq_upthreshold` % (20) held for `devfreq_hold_ms` (1000 ms) after
+the last burst, proportional below, lowest rate when idle. The
+parameters are writable in `/sys/module/rknpu/parameters/`. Without the
+hold, the governor lagged behind Frigate (5 detections/s, 25-40 ms each:
+38-45 ms whatever the threshold, polling interval or timer type),
+because one inference lasts about as long as the switch to 1 GHz
+(poll + SCMI clock + I2C regulator ramp).
+
+| Setting (ROCK 5B, 7.3.6, YOLOv9-t) | 5 det/s | back-to-back | Idle |
+|---|---|---|---|
+| Stuck at 200 MHz (before) | ~55 ms | - | 200 MHz |
+| `min_freq` forced to 1 GHz | 35.8 ms | 26 ms | 1 GHz, 850 mV |
+| 0007 (threshold 20 %, 1 s hold) | 38.8 ms | 26 ms | 300 MHz, 675 mV |
+
+The gap between 5 det/s and back-to-back (36 vs 26 ms, even at a fixed
+1 GHz) comes from the CPU (cpufreq `ondemand` on the A76 cores between
+detections), not from the NPU. In production, Frigate reports about
+28 ms per inference.
 
 ### Remaining limits
 

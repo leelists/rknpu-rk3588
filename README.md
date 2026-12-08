@@ -126,7 +126,11 @@ rknpu-rk3588/
 │   ├── 0001-devfreq-governor-conditional.patch
 │   │                                # Applied to ref/rknpu-module at build time
 │   │                                # (candidate for upstream to w568w)
-│   └── 0002..0005-*.patch           # IOMMU mode on mainline (see porting journal)
+│   ├── 0002..0005-*.patch           # IOMMU mode on mainline (see porting journal)
+│   ├── 0006-park-npu-clock-before-power-off.patch
+│   │                                # Module reload after a frequency change
+│   └── 0007-devfreq-load-based-governor.patch
+│                                    # NPU frequency scaling with the load
 ├── tests/
 │   ├── rknn_smoke.c                 # Minimal C inference test (libc + librknnrt)
 │   └── rknpu_bigalloc.c             # Large NPU buffer allocation test (IOMMU mode)

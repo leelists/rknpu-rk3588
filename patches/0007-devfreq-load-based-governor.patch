@@ -1,0 +1,327 @@
+From: rknpu-rk3588 project <noreply@example.invalid>
+Subject: [PATCH] devfreq: make rknpu_ondemand a load-based governor
+
+On mainline the NPU stays at the rate it had when the module loaded
+(200 MHz, below min_freq and outside the OPP table), and
+polling_interval is empty. The "rknpu_ondemand" governor of the port
+never decides anything: get_target_freq() returns
+rknpu_dev->ondemand_freq, set once at probe (the vendor
+rockchip_system_monitor that updated it is gone), and its empty
+event_handler never starts devfreq polling. The simple_ondemand
+fallback is rejected ("dvfs failed with (-22) error") because the
+driver passes its own structure as the governor data. With Frigate
+(YOLOv9-t on 3 cores) a detection took about 55 ms.
+
+Turn rknpu_ondemand into a real governor:
+- event_handler: start, stop, suspend and resume devfreq polling
+  (devfreq_monitor_*), handle devfreq_update_interval; the sysfs
+  polling_interval and timer attributes now work (default 50 ms);
+- get_dev_status: real busy time since the previous poll, including
+  the job in progress (a per-core devfreq_busy counter, reset at each
+  poll like the 1 s busy-time hrtimer does), load of the busiest core
+  rather than the sum of the three, measured total_time;
+- decision: above devfreq_upthreshold % load, go to the maximum rate
+  and hold it for devfreq_hold_ms after the last burst; below,
+  a rate proportional to the load (as simple_ondemand); idle, the
+  lowest rate;
+- module parameters, writable at runtime in
+  /sys/module/rknpu/parameters/: devfreq_upthreshold (20),
+  devfreq_downdifferential (5), devfreq_hold_ms (1000, 0 = no hold);
+- pass NULL as data to devm_devfreq_add_device(), so that the
+  simple_ondemand fallback (no governor header) no longer reads
+  inconsistent thresholds.
+
+The hold matters: one inference (25 to 40 ms) takes about as long as
+noticing the load and switching to 1 GHz (poll, SCMI clock, I2C
+regulator ramp), so a purely reactive governor lags behind a workload
+of short, regular bursts.
+
+Measured on Radxa ROCK 5B (RK3588), Armbian 7.3.6-edge-rockchip64,
+SDK 2.5.0, Frigate YOLOv9-t, median per detection:
+
+  setting                               5 det/s    back-to-back   idle
+  stuck at 200 MHz (before)             ~55 ms     -              200 MHz
+  min_freq forced to 1 GHz              35.8 ms    26 ms          1 GHz, 850 mV
+  this patch (threshold 20 %, 1 s hold) 38.8 ms    26 ms          300 MHz, 675 mV
+
+In production Frigate reports about 28 ms per inference. Also running
+on a FriendlyElec NanoPC-T6 (RK3588), where MobileNet v1 reaches
+501 inf/s single-core and 927 inf/s on 3 cores at 1 GHz.
+
+Check: cat /sys/class/devfreq/fdab0000.npu/{governor,polling_interval,
+cur_freq} gives rknpu_ondemand, 50, 300000000 at idle;
+/sys/class/devfreq/fdab0000.npu/trans_stat shows the 300 MHz <-> 1 GHz
+transitions under load.
+
+--- a/src/include/rknpu_drv.h
++++ b/src/include/rknpu_drv.h
+@@ -92,6 +92,8 @@
+ struct rknpu_timer {
+ 	ktime_t busy_time;
+ 	ktime_t total_busy_time;
++	/* busy time since the last devfreq poll (rknpu_ondemand governor) */
++	ktime_t devfreq_busy;
+ };
+ 
+ struct rknpu_subcore_data {
+@@ -142,6 +144,8 @@
+ 	struct thermal_cooling_device *devfreq_cooling;
+ 	struct devfreq *devfreq;
+ 	struct mutex devfreq_lock;
++	/* time of the last devfreq poll (npu_devfreq_get_dev_status) */
++	ktime_t devfreq_stat_time;
+ 	unsigned long ondemand_freq;
+ 	struct rockchip_opp_info opp_info;
+ 	unsigned long current_freq;
+--- a/src/rknpu_devfreq.c
++++ b/src/rknpu_devfreq.c
+@@ -26,21 +26,114 @@
+ /* ------------------------------------------------------------------ */
+ /*  Custom "rknpu_ondemand" governor                                  */
+ /*                                                                    */
+-/*  The driver sets rknpu_dev->ondemand_freq whenever a job is        */
+-/*  submitted (ramp up) or the idle timer fires (ramp down).          */
+-/*  The governor simply forwards that frequency to the devfreq core.  */
++/*  In the vendor kernel the frequency fed to this governor came from */
++/*  rockchip_system_monitor, which the mainline port removed: nothing */
++/*  updated rknpu_dev->ondemand_freq after probe, and the governor    */
++/*  never started polling, so the NPU stayed at its boot clock        */
++/*  (200 MHz on RK3588, below the lowest OPP).                        */
++/*                                                                    */
++/*  The governor is now load based, like simple_ondemand: it polls    */
++/*  every polling_ms, reads the busy ratio of the busiest NPU core    */
++/*  since the previous poll (npu_devfreq_get_dev_status), jumps to    */
++/*  the highest OPP above RKNPU_GOV_UPTHRESHOLD % and otherwise       */
++/*  scales the frequency with the load.  min_freq / max_freq in sysfs */
++/*  still bound the result.                                           */
+ /* ------------------------------------------------------------------ */
+ 
+ #ifdef RKNPU_HAVE_CUSTOM_GOV
++#define RKNPU_GOV_UPTHRESHOLD		20
++#define RKNPU_GOV_DOWNDIFFERENTIAL	5
++
++/*
++ * Tunable at runtime in /sys/module/rknpu/parameters/.  A low
++ * upthreshold favours latency ("race to idle"): an inference burst
++ * already makes the NPU jump to its highest OPP, and it falls back to
++ * the lowest one as soon as it is idle.
++ */
++static unsigned int devfreq_upthreshold = RKNPU_GOV_UPTHRESHOLD;
++module_param(devfreq_upthreshold, uint, 0644);
++MODULE_PARM_DESC(devfreq_upthreshold,
++		 "rknpu_ondemand: busy % above which the NPU runs at max frequency (1-100, default 20)");
++
++static unsigned int devfreq_downdifferential = RKNPU_GOV_DOWNDIFFERENTIAL;
++module_param(devfreq_downdifferential, uint, 0644);
++MODULE_PARM_DESC(devfreq_downdifferential,
++		 "rknpu_ondemand: hysteresis below upthreshold, in % (default 5)");
++
++/*
++ * Inferences (25-40 ms for a small detector) are about as short as the
++ * time needed to notice the load and switch to the top OPP (polling,
++ * SCMI clock, I2C regulator ramp): a purely reactive governor raises
++ * the frequency when the job is already over.  Once the load crossed
++ * upthreshold, stay at the highest OPP for devfreq_hold_ms, so that a
++ * stream of inferences (e.g. Frigate detecting at 5 fps while there is
++ * motion) runs at full speed, and the NPU still drops to its lowest OPP
++ * once it has been idle for that long.  0 disables the hold.
++ */
++static unsigned int devfreq_hold_ms = 1000;
++module_param(devfreq_hold_ms, uint, 0644);
++MODULE_PARM_DESC(devfreq_hold_ms,
++		 "rknpu_ondemand: keep the max frequency this long after the load crossed upthreshold, in ms (0 = off, default 1000)");
++
++static unsigned long rknpu_gov_hold_until;	/* jiffies */
++
+ static int devfreq_rknpu_ondemand_func(struct devfreq *df,
+ 				       unsigned long *freq)
+ {
+-	struct rknpu_device *rknpu_dev = df->data;
++	unsigned int hold_ms = READ_ONCE(devfreq_hold_ms);
++	unsigned int up = READ_ONCE(devfreq_upthreshold);
++	unsigned int down = READ_ONCE(devfreq_downdifferential);
++	struct devfreq_dev_status *stat;
++	unsigned long long a, b;
++	int err;
++
++	/* Inconsistent tunables: use the defaults. */
++	if (up == 0 || up > 100 || down >= up) {
++		up = RKNPU_GOV_UPTHRESHOLD;
++		down = RKNPU_GOV_DOWNDIFFERENTIAL;
++	}
++
++	err = devfreq_update_stats(df);
++	if (err)
++		return err;
++
++	stat = &df->last_status;
++
++	/* No measurement yet, or a counter wrap: go fast. */
++	if (stat->total_time == 0 || stat->busy_time > stat->total_time) {
++		*freq = DEVFREQ_MAX_FREQ;
++		return 0;
++	}
+ 
+-	if (rknpu_dev && rknpu_dev->ondemand_freq)
+-		*freq = rknpu_dev->ondemand_freq;
+-	else
+-		*freq = df->previous_freq;
++	/* Busy enough: highest OPP. */
++	if (stat->busy_time * 100 > stat->total_time * up) {
++		rknpu_gov_hold_until = jiffies + msecs_to_jiffies(hold_ms);
++		*freq = DEVFREQ_MAX_FREQ;
++		return 0;
++	}
++
++	/* Recently busy: keep the highest OPP for the next inference. */
++	if (hold_ms && time_before(jiffies, rknpu_gov_hold_until)) {
++		*freq = DEVFREQ_MAX_FREQ;
++		return 0;
++	}
++
++	/* Idle: lowest OPP (devfreq clamps to min_freq). */
++	if (stat->busy_time == 0 || stat->current_frequency == 0) {
++		*freq = DEVFREQ_MIN_FREQ;
++		return 0;
++	}
++
++	/*
++	 * Keep the load around (UPTHRESHOLD - DOWNDIFFERENTIAL / 2) %:
++	 * freq = cur * busy / total * 100 / (up - down / 2).
++	 * busy and total are in us (< 1e7 per poll) and the frequency in
++	 * Hz (<= 1e9): the products fit in 64 bits.
++	 */
++	a = (unsigned long long)stat->busy_time * stat->current_frequency;
++	b = div_u64(a, stat->total_time);
++	b *= 100;
++	*freq = (unsigned long)div_u64(b, up - down / 2);
+ 
+ 	return 0;
+ }
+@@ -48,11 +141,32 @@
+ static int devfreq_rknpu_ondemand_handler(struct devfreq *devfreq,
+ 					  unsigned int event, void *data)
+ {
++	switch (event) {
++	case DEVFREQ_GOV_START:
++		devfreq_monitor_start(devfreq);
++		break;
++	case DEVFREQ_GOV_STOP:
++		devfreq_monitor_stop(devfreq);
++		break;
++	case DEVFREQ_GOV_UPDATE_INTERVAL:
++		devfreq_update_interval(devfreq, (unsigned int *)data);
++		break;
++	case DEVFREQ_GOV_SUSPEND:
++		devfreq_monitor_suspend(devfreq);
++		break;
++	case DEVFREQ_GOV_RESUME:
++		devfreq_monitor_resume(devfreq);
++		break;
++	default:
++		break;
++	}
++
+ 	return 0;
+ }
+ 
+ static struct devfreq_governor devfreq_rknpu_ondemand = {
+ 	.name = "rknpu_ondemand",
++	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL | DEVFREQ_GOV_ATTR_TIMER,
+ 	.get_target_freq = devfreq_rknpu_ondemand_func,
+ 	.event_handler = devfreq_rknpu_ondemand_handler,
+ };
+@@ -101,25 +215,44 @@
+ {
+ 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+ 	struct rknpu_subcore_data *subcore_data;
++	struct rknpu_job *job;
+ 	unsigned long flags;
+-	ktime_t busy = 0;
++	ktime_t now, busy, max_busy = 0;
+ 
+ 	stat->current_frequency = rknpu_dev->current_freq;
+ 
+ 	/*
+-	 * Aggregate busy_time across all subcores.  The hrtimer handler
+-	 * snapshots total_busy_time every RKNPU_LOAD_INTERVAL (1 s).
++	 * Busy time of each subcore since the previous poll.  A job still
++	 * running is accounted up to now and its start mark moved, exactly
++	 * like the 1 s hrtimer does, so neither accounting counts it twice.
++	 * The load is the one of the busiest core: summing the cores would
++	 * exceed 100 % when several of them run.
+ 	 */
++	now = ktime_get();
+ 	for (int i = 0; i < rknpu_dev->config->num_irqs; i++) {
+ 		subcore_data = &rknpu_dev->subcore_datas[i];
+ 		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-		busy += subcore_data->timer.total_busy_time;
++		job = subcore_data->job;
++		if (job) {
++			busy = ktime_sub(now, job->hw_recoder_time);
++			subcore_data->timer.busy_time += busy;
++			subcore_data->timer.devfreq_busy += busy;
++			job->hw_recoder_time = now;
++		}
++		busy = subcore_data->timer.devfreq_busy;
++		subcore_data->timer.devfreq_busy = 0;
+ 		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++		if (busy > max_busy)
++			max_busy = busy;
+ 	}
+ 
+ 	/* Express times in microseconds for the devfreq governor. */
+-	stat->busy_time = ktime_to_us(busy);
+-	stat->total_time = RKNPU_LOAD_INTERVAL / 1000; /* ns -> us */
++	stat->total_time = rknpu_dev->devfreq_stat_time ?
++		ktime_to_us(ktime_sub(now, rknpu_dev->devfreq_stat_time)) : 0;
++	stat->busy_time = ktime_to_us(max_busy);
++	if (stat->busy_time > stat->total_time)
++		stat->busy_time = stat->total_time;
++	rknpu_dev->devfreq_stat_time = now;
+ 
+ 	return 0;
+ }
+@@ -211,13 +344,19 @@
+ 	}
+ #endif
+ 
++	/*
++	 * simple_ondemand reads its thresholds from devfreq->data
++	 * (struct devfreq_simple_ondemand_data): passing rknpu_dev there
++	 * made it fail every poll with -EINVAL.  rknpu_ondemand does not
++	 * use the data pointer.
++	 */
+ 	rknpu_dev->devfreq = devm_devfreq_add_device(dev, dp,
+ #ifdef RKNPU_HAVE_CUSTOM_GOV
+ 						      "rknpu_ondemand",
+ #else
+ 						      "simple_ondemand",
+ #endif
+-						      (void *)rknpu_dev);
++						      NULL);
+ 	if (IS_ERR(rknpu_dev->devfreq)) {
+ 		LOG_DEV_ERROR(dev, "failed to add devfreq device\n");
+ 		ret = PTR_ERR(rknpu_dev->devfreq);
+--- a/src/rknpu_drv.c
++++ b/src/rknpu_drv.c
+@@ -874,6 +874,8 @@
+ 			now = ktime_get();
+ 			subcore_data->timer.busy_time +=
+ 				ktime_sub(now, job->hw_recoder_time);
++			subcore_data->timer.devfreq_busy +=
++				ktime_sub(now, job->hw_recoder_time);
+ 			job->hw_recoder_time = now;
+ 		}
+ 
+--- a/src/rknpu_job.c
++++ b/src/rknpu_job.c
+@@ -480,6 +480,8 @@
+ 	now = ktime_get();
+ 	job->hw_elapse_time = ktime_sub(now, job->hw_commit_time);
+ 	subcore_data->timer.busy_time += ktime_sub(now, job->hw_recoder_time);
++	subcore_data->timer.devfreq_busy +=
++		ktime_sub(now, job->hw_recoder_time);
+ 	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+ 
+ 	if (atomic_dec_and_test(&job->interrupt_count)) {
